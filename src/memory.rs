@@ -2,7 +2,11 @@ use libc::{
     self, HOST_VM_INFO64, HOST_VM_INFO64_COUNT, KERN_SUCCESS, c_int, c_void, host_statistics64,
     integer_t, mach_msg_type_number_t, mach_port_t, vm_statistics64,
 };
-use std::{mem::{self, MaybeUninit}, ptr, time::{Duration, Instant}};
+use std::{
+    mem::{self, MaybeUninit},
+    ptr,
+    time::{Duration, Instant},
+};
 
 const SWAP_UPDATE_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -95,7 +99,8 @@ impl MemoryReader {
 
         // Update swap info only periodically
         let now = Instant::now();
-        let should_update_swap = self.last_swap_update
+        let should_update_swap = self
+            .last_swap_update
             .map(|last| now.duration_since(last) >= SWAP_UPDATE_INTERVAL)
             .unwrap_or(true);
         if should_update_swap {

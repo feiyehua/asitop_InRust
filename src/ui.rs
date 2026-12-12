@@ -1,6 +1,7 @@
 use crate::{
     io_stats::IoStats,
     memory::MemoryStats,
+    power::PowerSnapshot,
     powermetrics::{CoreMetrics, CpuMetrics, GpuMetrics},
     soc::SocInfo,
 };
@@ -12,6 +13,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, Borders, Gauge, Paragraph, RenderDirection, Sparkline, Wrap},
 };
+use std::collections::VecDeque;
 
 const CORE_MAX_COLUMNS: usize = 4;
 const CORE_FIXED_WIDTH: usize = 18;
@@ -28,22 +30,11 @@ pub struct UiSnapshot<'a> {
     pub color: Color,
     pub show_cores: bool,
     pub ane_percent: u64,
-    pub ane_power_w: f32,
-    pub ram_has_swap: bool,
-    pub swap_used_gb: f32,
-    pub swap_total_gb: f32,
+    pub ane_power_w: f64,
     pub cpu_power: PowerSnapshot,
     pub gpu_power: PowerSnapshot,
     pub package_power: PowerSnapshot,
-    pub power_history: Vec<f32>,
-}
-
-#[derive(Clone, Copy)]
-pub struct PowerSnapshot {
-    pub current: f32,
-    pub average: f32,
-    pub peak: f32,
-    pub percent_of_tdp: f32,
+    pub power_history: &'a VecDeque<f64>,
 }
 
 pub fn draw(frame: &mut Frame<'_>, data: &UiSnapshot<'_>) {
@@ -141,7 +132,7 @@ fn draw_processor(frame: &mut Frame<'_>, area: Rect, data: &UiSnapshot<'_>) {
     );
 
     let ane_title = format!(
-        "ANE Usage: {}% @ {:.1} W",
+        "ANE est. power: {}% @ {:.1} W",
         data.ane_percent, data.ane_power_w
     );
     render_usage_block(
@@ -158,10 +149,13 @@ fn draw_processor(frame: &mut Frame<'_>, area: Rect, data: &UiSnapshot<'_>) {
 }
 
 fn draw_memory(frame: &mut Frame<'_>, area: Rect, data: &UiSnapshot<'_>) {
-    let ram_title = if data.ram_has_swap {
+    let ram_title = if data.memory.swap_total_gb >= 0.1 {
         format!(
             "RAM Usage: {:.1}/{:.1} GB - swap {:.1}/{:.1} GB",
-            data.memory.used_gb, data.memory.total_gb, data.swap_used_gb, data.swap_total_gb
+            data.memory.used_gb,
+            data.memory.total_gb,
+            data.memory.swap_used_gb,
+            data.memory.swap_total_gb
         )
     } else {
         format!(
@@ -247,16 +241,16 @@ fn draw_power(frame: &mut Frame<'_>, area: Rect, data: &UiSnapshot<'_>) {
 }
 fn render_power_summary(frame: &mut Frame<'_>, area: Rect, data: &UiSnapshot<'_>) {
     let cpu_line = format!(
-        "CPU: {:.2}W ({:.0}% TDP) avg {:.2}W peak {:.2}W",
+        "CPU: {:.2}W ({:.0}% est.) avg {:.2}W peak {:.2}W",
         data.cpu_power.current,
-        data.cpu_power.percent_of_tdp,
+        data.cpu_power.current / f64::from(data.soc.cpu_max_power) * 100.0,
         data.cpu_power.average,
         data.cpu_power.peak
     );
     let gpu_line = format!(
-        "GPU: {:.2}W ({:.0}% TDP) avg {:.2}W peak {:.2}W",
+        "GPU: {:.2}W ({:.0}% est.) avg {:.2}W peak {:.2}W",
         data.gpu_power.current,
-        data.gpu_power.percent_of_tdp,
+        data.gpu_power.current / f64::from(data.soc.gpu_max_power) * 100.0,
         data.gpu_power.average,
         data.gpu_power.peak
     );
@@ -275,42 +269,21 @@ fn render_power_summary(frame: &mut Frame<'_>, area: Rect, data: &UiSnapshot<'_>
 }
 
 fn render_power_history(frame: &mut Frame<'_>, area: Rect, data: &UiSnapshot<'_>) {
-    let peak_limit = data.package_power.peak.max(0.1);
-    let mut values = combined_history_values(&data.power_history, peak_limit);
-    if area.width > 0 {
-        let max_points = area.width as usize;
-        if values.len() > max_points {
-            let start = values.len() - max_points;
-            values = values[start..].to_vec();
-        } else if values.len() < max_points {
-            let mut padded = vec![0; max_points - values.len()];
-            padded.extend(values);
-            values = padded;
-        }
+    let limit = data.package_power.peak.max(0.1);
+    let width = usize::from(area.width);
+    if width == 0 || area.height == 0 {
+        return;
     }
-    if values.is_empty() {
-        values.push(0);
+    let mut values = vec![0; width];
+    for (target, watts) in values.iter_mut().rev().zip(data.power_history.iter().rev()) {
+        *target = (watts / limit * 100.0).round() as u64;
     }
-    let max_value = values.iter().copied().max().unwrap_or(100).max(100);
     let spark = Sparkline::default()
         .style(Style::default().fg(data.color))
         .direction(RenderDirection::LeftToRight)
-        .max(max_value)
+        .max(100)
         .data(&values);
     frame.render_widget(spark, area);
-}
-
-fn combined_history_values(history: &[f32], peak_limit: f32) -> Vec<u64> {
-    history
-        .iter()
-        .map(|value| {
-            if peak_limit <= 0.0 {
-                (*value * 10.0).max(0.0).round() as u64
-            } else {
-                ((*value / peak_limit) * 100.0).round() as u64
-            }
-        })
-        .collect()
 }
 
 fn render_core_sections(frame: &mut Frame<'_>, area: Rect, data: &UiSnapshot<'_>) {

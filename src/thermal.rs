@@ -49,12 +49,11 @@ unsafe extern "C" {
 }
 
 pub fn read_warning_level() -> Option<ThermalLevel> {
-
-        let mut level = 0u32;
-        let status = unsafe { IOPMGetThermalWarningLevel(&mut level as *mut u32) };
-        if status == 0 {
-            Some(ThermalLevel::from(level))
-        } else {
-            None
-        }
+    let mut level = 0u32;
+    let status = unsafe { IOPMGetThermalWarningLevel(&mut level as *mut u32) };
+    if status == 0 {
+        Some(ThermalLevel::from(level))
+    } else {
+        None
+    }
 }

@@ -1,11 +1,17 @@
 use anyhow::{Context, Result};
 use plist::Date;
 use serde::Deserialize;
-use std::{collections::VecDeque, io::Cursor, time::SystemTime};
+use std::{
+    io::Cursor,
+    time::{Duration, SystemTime},
+};
 
 #[derive(Debug, Clone)]
 pub struct PowermetricsReading {
     pub timestamp: SystemTime,
+    pub elapsed: Option<Duration>,
+    /// CPU, GPU and ANE energy in joules during this sample.
+    pub joules: [f64; 3],
     pub thermal_pressure: String,
     pub cpu: CpuMetrics,
     pub gpu: GpuMetrics,
@@ -19,9 +25,6 @@ pub struct CpuMetrics {
     pub p_cluster_freq_mhz: u64,
     pub e_cores: Vec<CoreMetrics>,
     pub p_cores: Vec<CoreMetrics>,
-    pub cpu_w: f32,
-    pub gpu_w: f32,
-    pub ane_w: f32,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -40,6 +43,8 @@ pub struct GpuMetrics {
 #[derive(Debug, Deserialize)]
 struct RawSnapshot {
     timestamp: Date,
+    #[serde(default)]
+    elapsed_ns: u64,
     thermal_pressure: String,
     processor: RawProcessor,
     gpu: RawGpu,
@@ -67,13 +72,6 @@ struct RawCluster {
     cpus: Vec<RawCore>,
 }
 
-#[derive(Debug, Clone)]
-struct ClusterData {
-    name: String,
-    active_pct: u64,
-    freq_mhz: u64,
-}
-
 #[derive(Debug, Deserialize)]
 struct RawCore {
     cpu: u32,
@@ -95,75 +93,94 @@ pub fn decode(bytes: &[u8]) -> Result<PowermetricsReading> {
     Ok(convert_snapshot(raw))
 }
 
+/// Convert a complete snapshot. Energy is reported in millijoules, not watts.
 fn convert_snapshot(raw: RawSnapshot) -> PowermetricsReading {
-    let timestamp = raw.timestamp.into();
-    let mut e_clusters: Vec<ClusterData> = Vec::new();
-    let mut p_clusters: Vec<ClusterData> = Vec::new();
-    let mut e_cores = Vec::new();
-    let mut p_cores = Vec::new();
-
+    let mut efficiency = Group::default();
+    let mut performance = Group::default();
     for cluster in raw.processor.clusters {
-        let RawCluster {
-            name,
-            freq_hz,
-            idle_ratio,
-            down_ratio,
-            cpus,
-        } = cluster;
-        let freq_mhz = display_freq(freq_hz);
-        let active = ratio_to_pct(idle_ratio + down_ratio);
-        let is_e = name.starts_with(['E', 'e']);
-        if is_e {
-            e_clusters.push(ClusterData {
-                name: name.clone(),
-                active_pct: active,
-                freq_mhz,
-            });
-        } else if name.starts_with(['P', 'p']) {
-            p_clusters.push(ClusterData {
-                name: name.clone(),
-                active_pct: active,
-                freq_mhz,
-            });
-        }
-        for core in cpus {
-            let metrics = CoreMetrics {
-                id: core.cpu,
-                active_pct: ratio_to_pct(core.idle_ratio + core.down_ratio),
-                freq_mhz: display_freq(core.freq_hz),
-            };
-            if is_e {
-                e_cores.push(metrics);
-            } else {
-                p_cores.push(metrics);
-            }
+        match cluster.name.as_bytes().first().map(u8::to_ascii_uppercase) {
+            Some(b'E') => efficiency.add(cluster),
+            Some(b'P') => performance.add(cluster),
+            _ => continue,
         }
     }
-
-    let (e_cluster_active, e_cluster_freq) = aggregate_cluster(&e_clusters, &e_cores, 'E');
-    let (p_cluster_active, p_cluster_freq) = aggregate_cluster(&p_clusters, &p_cores, 'P');
-
     PowermetricsReading {
-        timestamp,
+        timestamp: raw.timestamp.into(),
+        elapsed: (raw.elapsed_ns > 0).then(|| Duration::from_nanos(raw.elapsed_ns)),
         thermal_pressure: raw.thermal_pressure,
+        joules: [
+            raw.processor.cpu_energy,
+            raw.processor.gpu_energy,
+            raw.processor.ane_energy,
+        ]
+        .map(|mj| mj.max(0.0) / 1000.0),
         cpu: CpuMetrics {
-            e_cluster_active,
-            e_cluster_freq_mhz: e_cluster_freq,
-            p_cluster_active,
-            p_cluster_freq_mhz: p_cluster_freq,
-            e_cores,
-            p_cores,
-            cpu_w: (raw.processor.cpu_energy / 1000.0) as f32,
-            gpu_w: (raw.processor.gpu_energy / 1000.0) as f32,
-            ane_w: (raw.processor.ane_energy / 1000.0) as f32,
+            e_cluster_active: efficiency.activity(),
+            p_cluster_active: performance.activity(),
+            e_cluster_freq_mhz: efficiency.freq,
+            p_cluster_freq_mhz: performance.freq,
+            e_cores: efficiency.cores,
+            p_cores: performance.cores,
         },
         gpu: GpuMetrics {
-            active_pct: ratio_to_pct(raw.gpu.idle_ratio),
+            active_pct: active_percent(raw.gpu.idle_ratio).round() as u64,
             freq_mhz: display_freq(raw.gpu.freq_hz),
         },
     }
 }
 
+/// Merge same-kind clusters without rounding each core before averaging.
+#[derive(Default)]
+struct Group {
+    cores: Vec<CoreMetrics>,
+    core_sum: f64,
+    cluster_sum: f64,
+    clusters: usize,
+    freq: u64,
+}
+
+impl Group {
+    /// Accumulate one physical cluster and its optional per-core counters.
+    fn add(&mut self, cluster: RawCluster) {
+        self.clusters += 1;
+        self.cluster_sum += active_percent(cluster.idle_ratio + cluster.down_ratio);
+        self.freq = self.freq.max(display_freq(cluster.freq_hz));
+        for core in cluster.cpus {
+            let active = active_percent(core.idle_ratio + core.down_ratio);
+            self.core_sum += active;
+            let freq_mhz = display_freq(core.freq_hz);
+            if cluster.freq_hz <= 0.0 {
+                self.freq = self.freq.max(freq_mhz);
+            }
+            self.cores.push(CoreMetrics {
+                id: core.cpu,
+                active_pct: active.round() as u64,
+                freq_mhz,
+            });
+        }
+    }
+
+    /// An idle core is a valid observation. Fall back only when core data is absent.
+    fn activity(&self) -> u64 {
+        let mean = if self.cores.is_empty() {
+            self.cluster_sum / self.clusters.max(1) as f64
+        } else {
+            self.core_sum / self.cores.len() as f64
+        };
+        mean.round() as u64
+    }
+}
+
+/// Clamp the combined idle and powered-down fractions to their physical range.
+fn active_percent(inactive: f64) -> f64 {
+    if inactive.is_finite() {
+        (1.0 - inactive.clamp(0.0, 1.0)) * 100.0
+    } else {
+        0.0
+    }
+}
+
+/// Convert the sample's frequency to MHz, accepting older MHz inputs.
 fn display_freq(freq_hz: f64) -> u64 {
     if !freq_hz.is_finite() || freq_hz <= 0.0 {
         0
@@ -174,146 +191,18 @@ fn display_freq(freq_hz: f64) -> u64 {
     }
 }
 
-fn ratio_to_pct(idle_ratio: f64) -> u64 {
-    if !idle_ratio.is_finite() {
-        return 0;
-    }
-    // Buggy as ratio > 1.0 may be true (due to floating point representation)
-    let ratio = if idle_ratio > 1.0001 {
-        idle_ratio / 100.0
-    } else {
-        idle_ratio
-    };
-    let ratio = ratio.clamp(0.0, 1.0);
-    ((1.0 - ratio) * 100.0).round() as u64
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-fn aggregate_cluster(clusters: &[ClusterData], cores: &[CoreMetrics], prefix: char) -> (u64, u64) {
-    let core_avg = core_average(cores);
-    let core_freq = core_max_freq(cores);
-    let (cluster_active, cluster_freq) = cluster_stats(clusters, prefix);
-
-    let active = if core_avg > 0 {
-        core_avg
-    } else {
-        cluster_active.unwrap_or(0)
-    };
-
-    let freq = cluster_freq.unwrap_or(core_freq);
-
-    (active, freq)
-}
-
-fn cluster_stats(clusters: &[ClusterData], prefix: char) -> (Option<u64>, Option<u64>) {
-    let primary_label = format!("{prefix}-Cluster");
-    if let Some(primary) = clusters.iter().find(|c| c.name == primary_label) {
-        let active = (primary.active_pct > 0).then_some(primary.active_pct);
-        let freq = (primary.freq_mhz > 0).then_some(primary.freq_mhz);
-        return (active, freq);
-    }
-
-    let matching: Vec<&ClusterData> = clusters
-        .iter()
-        .filter(|c| c.name.starts_with(prefix))
-        .collect();
-
-    // Guard against division by zero - matching.len() is checked to be non-empty
-    let matching_len = matching.len();
-    if matching_len > 0 {
-        let active_sum: u64 = matching.iter().map(|c| c.active_pct).sum();
-        let freq_max = matching.iter().map(|c| c.freq_mhz).max().unwrap_or(0);
-        // Safe division: matching_len is guaranteed > 0 here
-        let active = (active_sum > 0).then_some(active_sum / matching_len as u64);
-        let freq = (freq_max > 0).then_some(freq_max);
-        return (active, freq);
-    }
-
-    (None, None)
-}
-
-fn core_average(cores: &[CoreMetrics]) -> u64 {
-    if cores.is_empty() {
-        0
-    } else {
-        let sum: u64 = cores.iter().map(|c| c.active_pct).sum();
-        sum / cores.len() as u64
-    }
-}
-
-fn core_max_freq(cores: &[CoreMetrics]) -> u64 {
-    cores.iter().map(|c| c.freq_mhz).max().unwrap_or(0)
-}
-
-/// Helper storing datapoints for sparkline-style history charts.
-#[derive(Default)]
-pub struct History {
-    data: VecDeque<f32>,
-    max_len: usize,
-}
-
-impl History {
-    pub fn new(max_len: usize) -> Self {
-        Self {
-            data: VecDeque::with_capacity(max_len),
-            max_len,
-        }
-    }
-
-    pub fn push(&mut self, value: f32) {
-        if self.data.len() == self.max_len {
-            self.data.pop_front();
-        }
-        self.data.push_back(value);
-    }
-
-    pub fn values(&self) -> Vec<f32> {
-        self.data.iter().copied().collect()
-    }
-}
-
-#[derive(Default)]
-pub struct RollingAverage {
-    data: VecDeque<f32>,
-    max_len: usize,
-    sum: f32,
-    push_count: u32,
-}
-
-impl RollingAverage {
-    pub fn new(max_len: usize) -> Self {
-        Self {
-            data: VecDeque::with_capacity(max_len),
-            max_len,
-            sum: 0.0,
-            push_count: 0,
-        }
-    }
-
-    pub fn push(&mut self, value: f32) {
-        if self.max_len == 0 {
-            return;
-        }
-        if self.data.len() == self.max_len {
-            if let Some(front) = self.data.pop_front() {
-                self.sum -= front;
-            }
-        }
-        self.sum += value;
-        self.data.push_back(value);
-        self.push_count += 1;
-
-        // Recalculate sum periodically to avoid floating point drift
-        if self.push_count >= 1000 {
-            self.sum = self.data.iter().sum();
-            self.push_count = 0;
-        }
-    }
-
-    pub fn average(&self) -> f32 {
-        if self.data.is_empty() {
-            0.0
-        } else {
-            self.sum / self.data.len() as f32
-        }
+    /// Confirm that near-zero activity never falls back to a busy cluster.
+    #[test]
+    fn idle_core_and_units() {
+        let sample = decode(include_bytes!("../tests/fixtures/sample.plist")).unwrap();
+        assert_eq!(sample.cpu.e_cluster_active, 0);
+        assert_eq!(sample.cpu.e_cluster_freq_mhz, 2000);
+        assert_eq!(sample.gpu.active_pct, 25);
+        assert_eq!(sample.joules, [5.0, 2.5, 1.25]);
+        assert_eq!(sample.elapsed, Some(Duration::from_millis(2500)));
     }
 }
