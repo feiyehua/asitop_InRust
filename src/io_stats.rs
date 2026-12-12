@@ -31,12 +31,12 @@ impl IoSampler {
             }
             self.network = Some((now, next));
         }
-        if let Some(next) = disk::read_disk_counters() {
-            if let Some((last, old)) = self.disk.replace((now, next)) {
-                let elapsed = now.duration_since(last);
-                stats.disk_read_mbps = rate(next.0, old.0, elapsed);
-                stats.disk_write_mbps = rate(next.1, old.1, elapsed);
-            }
+        if let Some(next) = disk::read_disk_counters()
+            && let Some((last, old)) = self.disk.replace((now, next))
+        {
+            let elapsed = now.duration_since(last);
+            stats.disk_read_mbps = rate(next.0, old.0, elapsed);
+            stats.disk_write_mbps = rate(next.1, old.1, elapsed);
         }
         stats
     }

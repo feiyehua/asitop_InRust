@@ -228,6 +228,17 @@ mod tests {
         assert_eq!(names, [("P", 2), ("S", 1), ("X-Cluster", 1)]);
     }
 
+    /// Some macOS versions emit integer energy counters and omit elapsed_ns.
+    #[test]
+    fn integer_energy_and_missing_duration() {
+        let xml = include_str!("../tests/fixtures/sample.plist")
+            .replace("<real>5000</real>", "<integer>5000</integer>")
+            .replace("<key>elapsed_ns</key><integer>2500000000</integer>", "");
+        let sample = decode(xml.as_bytes()).unwrap();
+        assert_eq!(sample.joules[0], 5.0);
+        assert_eq!(sample.elapsed, None);
+    }
+
     /// Confirm that near-zero activity never falls back to a busy cluster.
     #[test]
     fn idle_core_and_units() {

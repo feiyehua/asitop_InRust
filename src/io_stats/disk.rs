@@ -13,6 +13,7 @@ struct IOIterator {
 }
 
 impl IOIterator {
+    /// Create an iterator over the currently registered block devices.
     fn for_block_storage() -> Option<Self> {
         // SAFETY: IOServiceMatching is called with a valid C string
         let matching = unsafe { IOServiceMatching(c"IOBlockStorageDriver".as_ptr()) };
@@ -39,6 +40,7 @@ impl IOIterator {
 impl Iterator for IOIterator {
     type Item = IOObject;
 
+    /// Advance the registry iterator and take ownership of the next service.
     fn next(&mut self) -> Option<Self::Item> {
         // SAFETY: handle is guaranteed to be valid from constructor
         let entry = unsafe { IOIteratorNext(self.handle) };
@@ -51,6 +53,7 @@ impl Iterator for IOIterator {
 }
 
 impl Drop for IOIterator {
+    /// Release the owned system reference once.
     fn drop(&mut self) {
         if self.handle != 0 {
             // SAFETY: handle is guaranteed to be valid from constructor
@@ -65,6 +68,7 @@ struct IOObject {
 }
 
 impl Drop for IOObject {
+    /// Release the owned system reference once.
     fn drop(&mut self) {
         if self.handle != 0 {
             // SAFETY: handle is guaranteed to be valid from IOIteratorNext
@@ -98,6 +102,7 @@ struct CFRef {
 }
 
 impl CFRef {
+    /// Copy the property dictionary of the supplied registry entry.
     fn from_registry_entry(entry: io_registry_entry_t) -> Option<Self> {
         let mut properties: CFMutableDictionaryRef = ptr::null_mut();
         // SAFETY: IORegistryEntryCreateCFProperties is called with valid parameters
@@ -113,12 +118,14 @@ impl CFRef {
         }
     }
 
+    /// Borrow the registry properties while their owner is alive.
     fn as_dict(&self) -> CFDictionaryRef {
         self.ptr as CFDictionaryRef
     }
 }
 
 impl Drop for CFRef {
+    /// Release the owned system reference once.
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             // SAFETY: ptr is guaranteed to be valid from constructor
@@ -127,6 +134,7 @@ impl Drop for CFRef {
     }
 }
 
+/// Read total bytes transferred by this storage service.
 fn read_entry_bytes(entry: io_registry_entry_t) -> Option<(u64, u64)> {
     let properties = CFRef::from_registry_entry(entry)?;
 
@@ -137,6 +145,7 @@ fn read_entry_bytes(entry: io_registry_entry_t) -> Option<(u64, u64)> {
     Some((bytes_read, bytes_write))
 }
 
+/// Borrow the nested statistics dictionary for the specified key.
 fn get_dict_value(dict: CFDictionaryRef, key: &str) -> Option<CFDictionaryRef> {
     let cf_key = CFString::new(key)?;
     let mut value: *const c_void = ptr::null();
@@ -151,6 +160,7 @@ fn get_dict_value(dict: CFDictionaryRef, key: &str) -> Option<CFDictionaryRef> {
     }
 }
 
+/// Convert the numeric property for this key to a nonnegative byte count.
 fn get_number(dict: CFDictionaryRef, key: &str) -> Option<u64> {
     let cf_key = CFString::new(key)?;
     let mut value: *const c_void = ptr::null();
@@ -185,6 +195,7 @@ struct CFString {
 }
 
 impl CFString {
+    /// Create an owned UTF-8 Core Foundation key from the input string.
     fn new(value: &str) -> Option<Self> {
         let cstring = CString::new(value).ok()?;
         // SAFETY: CFStringCreateWithCString is called with valid C string and encoding
@@ -203,12 +214,14 @@ impl CFString {
         }
     }
 
+    /// Borrow a pointer to this key for dictionary lookup.
     fn as_ptr(&self) -> *const c_void {
         self.ptr as *const c_void
     }
 }
 
 impl Drop for CFString {
+    /// Release the owned system reference once.
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             // SAFETY: ptr is guaranteed to be valid from constructor

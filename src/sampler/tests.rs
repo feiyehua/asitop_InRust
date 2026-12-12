@@ -62,3 +62,27 @@ fn bounded_retries() {
     assert_eq!(sampler.failures, MAX_RETRIES);
     assert!(sampler.warning.unwrap().contains("Stale"));
 }
+
+/// A stalled process must be reaped and its warning cleared on a successful retry.
+#[test]
+fn timeout_and_recovery() {
+    let mut cmd = Command::new("/bin/sh");
+    cmd.args([
+        "-c",
+        r#"printf '%s\0' "$1"; exec /bin/sleep 20"#,
+        "fixture",
+        SAMPLE,
+    ]);
+    let mut sampler = PowerSampler::launch(cmd, Duration::from_secs(60), 0).unwrap();
+    sampler.first().unwrap();
+    sampler.last_sample = Instant::now() - sampler.timeout;
+    assert!(sampler.poll().unwrap().is_none());
+    assert!(sampler.warning.as_deref().unwrap().contains("timed out"));
+    let start = Instant::now();
+    while sampler.poll().unwrap().is_none() {
+        assert!(start.elapsed() < Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(10));
+    }
+    assert!(sampler.warning.is_none());
+    assert_eq!(sampler.failures, 0);
+}

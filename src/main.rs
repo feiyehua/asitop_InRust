@@ -1,9 +1,10 @@
 mod app;
-mod power;
-use app::AppState;
+#[cfg(test)]
+mod benchmark;
 mod config;
 mod io_stats;
 mod memory;
+mod power;
 mod powermetrics;
 mod sampler;
 mod soc;
@@ -11,6 +12,7 @@ mod thermal;
 mod ui;
 
 use anyhow::{Context, Result};
+use app::AppState;
 use clap::Parser;
 use config::Cli;
 use crossterm::event::{self, Event, KeyCode, KeyModifiers};
@@ -30,7 +32,7 @@ fn main() -> Result<()> {
     let mut sampler = PowerSampler::start(Duration::from_secs(cli.interval), cli.max_count)?;
     let first = sampler
         .first()
-        .context("Cannot sample hardware. Run asitop_in_rust with sudo")?;
+        .context("Cannot read powermetrics. Live sampling requires sudo")?;
     let mut state = AppState::new(cli, soc, first);
     ratatui::run(|terminal| run_ui(terminal, &mut state, &mut sampler))
 }

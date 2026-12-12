@@ -29,6 +29,7 @@ pub struct MemoryReader {
 }
 
 impl MemoryReader {
+    /// Acquire one Mach port and cache the page size and physical RAM capacity.
     pub fn new() -> Self {
         #[allow(deprecated)]
         let host_port = unsafe { libc::mach_host_self() };
@@ -47,6 +48,7 @@ impl MemoryReader {
         }
     }
 
+    /// Read resident usage and refresh swap no more than once per second.
     pub fn read(&mut self) -> MemoryStats {
         let mut stats = MaybeUninit::<vm_statistics64>::uninit();
         let mut count: mach_msg_type_number_t = HOST_VM_INFO64_COUNT;
@@ -58,7 +60,7 @@ impl MemoryReader {
                 &mut count,
             )
         };
-        if result != KERN_SUCCESS {
+        if result != KERN_SUCCESS || count != HOST_VM_INFO64_COUNT {
             return MemoryStats {
                 total_gb: bytes_to_gb(self.total_bytes),
                 ..MemoryStats::default()
@@ -119,6 +121,7 @@ impl MemoryReader {
 }
 
 impl Drop for MemoryReader {
+    /// Release the host port acquired at construction.
     fn drop(&mut self) {
         unsafe {
             if self.host_port != 0 {
@@ -130,6 +133,7 @@ impl Drop for MemoryReader {
     }
 }
 
+/// Return total and used swap in bytes.
 fn read_swap_usage() -> (u64, u64) {
     let mut swap = MaybeUninit::<libc::xsw_usage>::uninit();
     let mut mib = [libc::CTL_VM, libc::VM_SWAPUSAGE];
@@ -144,7 +148,7 @@ fn read_swap_usage() -> (u64, u64) {
             0,
         )
     };
-    if result == 0 {
+    if result == 0 && len == mem::size_of::<libc::xsw_usage>() {
         // SAFETY: sysctl succeeded, so swap is fully initialized
         let swap = unsafe { swap.assume_init() };
         (swap.xsu_total, swap.xsu_used)
@@ -153,6 +157,7 @@ fn read_swap_usage() -> (u64, u64) {
     }
 }
 
+/// Read the hardware RAM capacity in bytes.
 fn read_total_memory() -> Option<u64> {
     let mut value: u64 = 0;
     let mut len = mem::size_of::<u64>();
@@ -170,6 +175,7 @@ fn read_total_memory() -> Option<u64> {
     if result == 0 { Some(value) } else { None }
 }
 
+/// Convert a byte count to binary gigabytes for display.
 fn bytes_to_gb(bytes: u64) -> f32 {
     (bytes as f32) / (1024.0 * 1024.0 * 1024.0)
 }

@@ -20,7 +20,7 @@ pub struct Cli {
     #[arg(long, default_value_t = 30, value_name = "SECONDS", value_parser = clap::value_parser!(u64).range(1..=86400))]
     pub avg: u64,
 
-    /// When true, render per-core information instead of compact gauges.
+    /// Show a per-core grid below the summary.
     #[arg(long, default_value_t = false)]
     pub show_cores: bool,
 
@@ -28,7 +28,7 @@ pub struct Cli {
     #[arg(long, value_name = "CPU,GPU,ANE", value_parser = parse_reference)]
     pub power_reference: Option<[f64; 3]>,
 
-    /// Restart powermetrics after this many samples (0 = never restart).
+    /// Restart powermetrics after this many samples (0 = no scheduled restart).
     #[arg(long, default_value_t = 0, value_name = "COUNT")]
     pub max_count: u64,
 }

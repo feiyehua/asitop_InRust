@@ -1,75 +1,53 @@
-# asitop In Rust
+# asitop in Rust
 
-This is the Rust refactored version of the original [asitop](https://github.com/tlkh/asitop). Built with the Ratatui UI, the Rust version fixes the memory leak issue present in the original Python version (see Issue [#80](https://github.com/tlkh/asitop/issues/80) in the original repository) and reduces long-term memory usage to around 4MB, approximately **25% of the short-term memory usage of the original asitop**.
+[中文](../README.md)
 
-## Memory Usage in Rust Version: 3.8MB
-![Memory Usage in Rust Version](../IMG/MEMRUST.png)
+A terminal monitor for Apple Silicon Macs inspired by [asitop](https://github.com/tlkh/asitop). It shows CPU groups and individual cores, GPU load, ANE power, memory, swap, disk and network activity.
 
-## Memory Usage in Python Version: 16.8MB
-![Memory Usage in Python Version](../IMG/MEMPYTHON.png)
+## Run
 
-I once ran the original asitop for two days over a weekend, and the memory leak completely filled the swap space on my 512 GB hard drive.
-
-## Preview
-
-![Default View](../IMG/IMG1.png)
-
-Single-core view enabled with the `--show-cores` parameter:
-
-![Single-Core View](../IMG/IMG2.png)
-
-## Features
-
-- Displays block usage bars and power consumption information for CPU (clusters + single cores), GPU, and ANE, with support for rolling averages and peak tracking.
-- Provides an overview of system status, including memory, swap, current power consumption, average power consumption, peak power consumption, network, and disk I/O rates.
-- Supports customizable refresh intervals, rolling average windows for CPU & GPU power consumption, color schemes, as well as optional single-core views and automatic `powermetrics` restarts.
-- UI layout adapts to terminal window size.
-
-## Build Instructions
+Install stable Rust on macOS and run these commands from the repository root. Only live hardware sampling needs administrator privileges.
 
 ```bash
-cd asitop_InRust
-cargo build --release
+cargo build --locked --release
+sudo ./target/release/asitop_in_rust --show-cores
 ```
 
-The executable will be located at `target/release/asitop_in_rust`.
-### Install
+To install the binary, use `cargo install --locked --path .`. Press `q`, `Esc` or `Ctrl+C` to quit.
+
+| Option | Default | Meaning |
+| --- | --- | --- |
+| `--interval` | 2 | Sampling interval in seconds, 1 to 2147483 |
+| `--avg` | 30 | Power averaging window in seconds, 1 to 86400 |
+| `--show-cores` | Off | Show individual cores, adding frequencies and bars when space permits |
+| `--max-count` | 0 | Restart the sampler after this many records. Zero disables scheduled restarts |
+| `--power-reference` | Estimated by chip family | Positive CPU, GPU and ANE reference values in watts, e.g. `40,35,8` |
+| `--color` | 2 | 0 through 8 select black, red, green, yellow, blue, magenta, cyan, white and light magenta |
+
+## Reading the dashboard
+
+- CPU groups come from the sample. Activity is averaged across cores of each type, using cluster values only when per-core data is absent. Available fields vary by machine and OS.
+- Power uses the sample's `elapsed_ns` when available, then the timestamp difference or the configured interval for the first reading. The average weights the measured portion of each interval. Peaks cover this session and the chart retains the last 120 points.
+- Percentages marked `ref.` compare power with estimated reference values. CPU/GPU/ANE defaults in watts are 25/25/8 for base models, 45/45/8 for Pro, 100/100/16 for Max and 150/150/16 for Ultra. The ANE percentage measures relative power only. Total power includes only these three components.
+- Start with an 80×24 terminal. Resize events reflow the grid immediately. The title shows how many cores are hidden. Below 54×18 the display switches to a summary.
+- The sampler streams NUL-delimited plists through a pipe with a 1 MiB record limit and a two-record queue. Startup errors are reported immediately. After startup, invalid records, an exited child or no data for two intervals (minimum five seconds) trigger a stale-data notice and up to three consecutive retries.
+
+## Development
 
 ```bash
-cargo install --path .
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked --all-targets
+cargo test --locked --release benchmark -- --ignored --nocapture
 ```
 
-## Usage
+The release benchmark decodes the [synthetic sample](../tests/fixtures/sample.plist) and updates power statistics 20,000 times. It excludes hardware sampling, terminal output and long-term memory measurements.
 
-`powermetrics` requires `sudo` to read hardware counters. Example usage:
+## Earlier versions
 
-```bash
-sudo target/release/asitop_in_rust --interval 2 --avg 30 --color 2 --show-cores
-```
+These screenshots document earlier layouts and memory use.
 
-### Parameters
-
-- `--interval <seconds>`: Refresh rate, which is also the sampling interval for `powermetrics`.
-- `--avg <seconds>`: Rolling average window for power readings.
-- `--color <0-8>`: Select a preset color scheme.
-
-  | Value | Color        |
-  |-------|--------------|
-  |  0    | Black        |
-  |  1    | Red          |
-  |  2    | Green        |
-  |  3    | Yellow       |
-  |  4    | Blue         |
-  |  5    | Magenta      |
-  |  6    | Cyan         |
-  |  7    | White        |
-  |  8    | LightMagenta |
-
-  Default: `Green`
-- `--show-cores`: Enable single-core view.
-- `--max-count <n>`: Automatically restart `powermetrics` after `n` samples (0 means never restart).
-
-Default parameters:
-`--interval 2 --avg 30 --color 1`
-
-Press `q`, `Esc`, or `Ctrl+C` to exit the interface.
+![Default view](../IMG/IMG1.png)
+![Per-core view](../IMG/IMG2.png)
+![Earlier Rust version](../IMG/MEMRUST.png)
+![Original Python version](../IMG/MEMPYTHON.png)
