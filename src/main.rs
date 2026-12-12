@@ -2,6 +2,7 @@ mod config;
 mod io_stats;
 mod memory;
 mod powermetrics;
+mod sampler;
 mod soc;
 mod thermal;
 mod ui;
@@ -9,209 +10,79 @@ mod ui;
 use anyhow::{Context, Result};
 use clap::Parser;
 use config::Cli;
-use crossterm::{
-    cursor::Show,
-    event::{self, Event, KeyCode, KeyModifiers},
-    execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
-};
+use crossterm::event::{self, Event, KeyCode, KeyModifiers};
 use io_stats::{IoSampler, IoStats};
 use memory::{MemoryReader, MemoryStats};
-use powermetrics::{
-    CpuMetrics, GpuMetrics, History, PowermetricsReader, PowermetricsReading, RollingAverage,
-    cleanup_powermetrics_files, new_timecode, run_powermetrics,
-};
-use ratatui::{Terminal, backend::CrosstermBackend, prelude::*};
+use powermetrics::{CpuMetrics, GpuMetrics, History, PowermetricsReading, RollingAverage};
+use ratatui::prelude::*;
+use sampler::PowerSampler;
 use soc::SocInfo;
-use std::{
-    io::{self, stdout},
-    process::Child,
-    thread,
-    time::{Duration, Instant},
-};
+use std::time::Duration;
 use thermal::{ThermalLevel, read_warning_level};
 use ui::{PowerSnapshot, UiSnapshot};
 
-/// RAII wrapper for powermetrics child process.
-/// Ensures the child process is killed and waited on when dropped,
-/// preventing orphan processes on panic or early return.
-struct PowermetricsGuard {
-    child: Option<Child>,
-}
-
-impl PowermetricsGuard {
-    fn new(child: Child) -> Self {
-        Self { child: Some(child) }
-    }
-
-    /// Kill and restart the process with a new timecode
-    fn restart(&mut self, timecode: &str, interval_ms: u64) -> Result<()> {
-        // Kill existing process first
-        if let Some(ref mut child) = self.child {
-            child.kill().ok();
-            child.wait().ok();
-        }
-        // Start new process
-        self.child = Some(run_powermetrics(timecode, interval_ms)?);
-        Ok(())
-    }
-
-    /// Explicitly stop the child process
-    fn stop(&mut self) {
-        if let Some(ref mut child) = self.child {
-            child.kill().ok();
-            child.wait().ok();
-        }
-        self.child = None;
-    }
-}
-
-impl Drop for PowermetricsGuard {
-    fn drop(&mut self) {
-        // Ensure cleanup on panic or early return
-        if let Some(ref mut child) = self.child {
-            // Send SIGKILL and wait to reap the process
-            child.kill().ok();
-            child.wait().ok();
-        }
-    }
-}
-
+/// Start sampling before taking over the terminal so startup errors remain readable.
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    println!("\nASITOP_IN_RUST - An improved and refactored version of ASITOP, a performance monitoring CLI tool for Apple Silicon");
-    println!("Original ASITOP https://github.com/tlkh/asitop");
-    println!("Get help at https://github.com/Aeovy/asitop_InRust\n");
-    println!("[1/3] Detecting SoC and preparing powermetrics\n");
-
     let soc = SocInfo::detect();
-    let mut memory_reader = MemoryReader::new();
-    let mut io_sampler = IoSampler::new();
-    cleanup_powermetrics_files().ok();
-
-    println!("[2/3] Starting powermetrics process\n");
-    let mut timecode = new_timecode();
-    let child =
-        run_powermetrics(&timecode, cli.interval * 1000).context("failed to spawn powermetrics")?;
-    // Wrap child in RAII guard to ensure cleanup on panic or early return
-    let mut guard = PowermetricsGuard::new(child);
-    let mut pm_reader = PowermetricsReader::new(&timecode);
-    println!("[3/3] Waiting for first reading...\n");
-
-    let first_reading = wait_for_reading(&mut pm_reader, Duration::from_millis(100))
-        .context("powermetrics never produced a reading")?;
-
-    let mut state = AppState::new(cli.clone(), soc, &mut memory_reader);
-    state.apply_reading(first_reading, &mut io_sampler);
-    state.memory_stats = memory_reader.read();
-
-    let result = run_ui(
-        &mut state,
-        &mut guard,
-        &mut timecode,
-        &mut pm_reader,
-        &mut memory_reader,
-        &mut io_sampler,
+    println!(
+        "{} | Waiting for powermetrics ({}s interval)...",
+        soc.name, cli.interval
     );
-
-    // Explicitly stop before terminal cleanup for clean shutdown
-    guard.stop();
-
-    if let Err(err) = cleanup_terminal() {
-        eprintln!("failed to restore terminal: {err}");
-    }
-
-    if let Err(err) = result {
-        eprintln!("asitop exited with error: {err}");
-        return Err(err);
-    }
-
-    Ok(())
+    let mut sampler = PowerSampler::start(Duration::from_secs(cli.interval), cli.max_count)?;
+    let first = sampler
+        .first()
+        .context("Cannot sample hardware. Run asitop_in_rust with sudo")?;
+    let mut memory = MemoryReader::new();
+    let mut io = IoSampler::new();
+    let mut state = AppState::new(cli, soc, &mut memory);
+    state.apply_reading(first, &mut io);
+    ratatui::run(|terminal| run_ui(terminal, &mut state, &mut sampler, &mut memory, &mut io))
 }
 
-/// Wait for powermetrics to produce the first reading, with timeout
-fn wait_for_reading(reader: &mut PowermetricsReader, wait: Duration) -> Result<PowermetricsReading> {
-    const MAX_ATTEMPTS: u32 = 300; // Wait up to 30 seconds (300 * 100ms)
-    for attempt in 0..MAX_ATTEMPTS {
-        if let Some(reading) = reader.parse()? {
-            return Ok(reading);
-        }
-        if attempt % 50 == 49 {
-            eprintln!("Still waiting for powermetrics data... ({} seconds)", (attempt + 1) / 10);
-        }
-        thread::sleep(wait);
-    }
-    anyhow::bail!("Timeout waiting for powermetrics data ({}s)", MAX_ATTEMPTS as u64 * wait.as_millis() as u64 / 1000)
-}
-
-fn setup_terminal() -> Result<Terminal<CrosstermBackend<io::Stdout>>> {
-    enable_raw_mode()?;
-    execute!(stdout(), EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout());
-    Terminal::new(backend).map_err(Into::into)
-}
-
-fn cleanup_terminal() -> Result<()> {
-    disable_raw_mode().ok();
-    execute!(stdout(), Show, LeaveAlternateScreen).ok();
-    Ok(())
-}
-
+/// Drive the terminal with independent input and sampler events. Redraw on changes only.
 fn run_ui(
+    terminal: &mut ratatui::DefaultTerminal,
     state: &mut AppState,
-    guard: &mut PowermetricsGuard,
-    timecode: &mut String,
-    pm_reader: &mut PowermetricsReader,
-    memory_reader: &mut MemoryReader,
-    io_sampler: &mut IoSampler,
+    sampler: &mut PowerSampler,
+    memory: &mut MemoryReader,
+    io: &mut IoSampler,
 ) -> Result<()> {
-    let mut terminal = setup_terminal()?;
-    let mut last_sample = Instant::now();
-    let poll_rate = Duration::from_millis(100);
-    let mut running = true;
-    let mut needs_redraw = true;
-
-    while running {
-        if event::poll(poll_rate)? {
-            if let Event::Key(key) = event::read()? {
-                match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => running = false,
-                    KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => {
-                        running = false;
-                    }
-                    _ => {}
+    let mut redraw = true;
+    loop {
+        if redraw {
+            terminal.draw(|frame| {
+                ui::draw(frame, &state.snapshot());
+                if let Some(message) = &sampler.warning {
+                    let row = Rect {
+                        height: frame.area().height.min(1),
+                        ..frame.area()
+                    };
+                    frame.render_widget(ratatui::widgets::Clear, row);
+                    frame.render_widget(Line::from(message.as_str()).yellow(), row);
                 }
-            }
-        }
-
-        if last_sample.elapsed() >= Duration::from_millis(100) {
-            if let Some(reading) = pm_reader.parse()? {
-                if state.update_if_new(reading, memory_reader, io_sampler) {
-                    last_sample = Instant::now();
-                    needs_redraw = true;
-                }
-            }
-        }
-
-        if state.config.max_count > 0 && state.samples_taken >= state.config.max_count {
-            *timecode = new_timecode();
-            guard.restart(timecode, state.config.interval * 1000)?;
-            pm_reader.set_timecode(timecode);
-            state.samples_taken = 0;
-            state.last_timestamp = None;
-        }
-
-        if needs_redraw {
-            terminal.draw(|f| {
-                let snapshot = state.snapshot();
-                ui::draw(f, &snapshot);
             })?;
-            needs_redraw = false;
+            redraw = false;
         }
+        if event::poll(Duration::from_millis(100))? {
+            match event::read()? {
+                Event::Key(key)
+                    if matches!(key.code, KeyCode::Char('q') | KeyCode::Esc)
+                        || (key.code == KeyCode::Char('c')
+                            && key.modifiers.contains(KeyModifiers::CONTROL)) =>
+                {
+                    return Ok(());
+                }
+                Event::Resize(..) => redraw = true,
+                _ => {}
+            }
+        }
+        let previous = sampler.warning.clone();
+        if let Some(reading) = sampler.poll()? {
+            redraw |= state.update_if_new(reading, memory, io);
+        }
+        redraw |= previous != sampler.warning;
     }
-
-    terminal.show_cursor().ok();
-    Ok(())
 }
 
 fn color_from_arg(arg: u8) -> Color {
@@ -252,7 +123,6 @@ struct AppState {
     package_power: f32,
     ane_percent: u64,
     ane_power: f32,
-    pub samples_taken: u64,
 }
 
 impl AppState {
@@ -286,7 +156,6 @@ impl AppState {
             package_power: 0.0,
             ane_percent: 0,
             ane_power: 0.0,
-            samples_taken: 0,
         }
     }
 
@@ -298,7 +167,6 @@ impl AppState {
         self.refresh_thermal_level();
         self.update_power_stats();
         self.refresh_io(io_sampler);
-        self.samples_taken += 1;
     }
 
     fn update_if_new(
@@ -320,7 +188,6 @@ impl AppState {
         self.refresh_thermal_level();
         self.update_power_stats();
         self.refresh_io(io_sampler);
-        self.samples_taken += 1;
         true
     }
 
@@ -332,10 +199,13 @@ impl AppState {
         let interval = std::cmp::max(self.config.interval, 1) as f32;
         self.cpu_power = self.cpu_metrics.cpu_w / interval;
         self.gpu_power = self.cpu_metrics.gpu_w / interval;
-        self.package_power = (self.cpu_metrics.cpu_w + self.cpu_metrics.gpu_w + self.cpu_metrics.ane_w) / interval;
+        self.package_power =
+            (self.cpu_metrics.cpu_w + self.cpu_metrics.gpu_w + self.cpu_metrics.ane_w) / interval;
         self.ane_power = self.cpu_metrics.ane_w / interval;
         let ane_max = self.soc.ane_max_power.max(1.0);
-        self.ane_percent = ((self.ane_power / ane_max) * 100.0).clamp(0.0, 100.0).round() as u64;
+        self.ane_percent = ((self.ane_power / ane_max) * 100.0)
+            .clamp(0.0, 100.0)
+            .round() as u64;
 
         self.cpu_peak = self.cpu_peak.max(self.cpu_power);
         self.gpu_peak = self.gpu_peak.max(self.gpu_power);

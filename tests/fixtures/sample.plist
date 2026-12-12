@@ -1,0 +1,32 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>timestamp</key><date>2026-01-01T00:00:01Z</date>
+  <key>elapsed_ns</key><integer>2500000000</integer>
+  <key>thermal_pressure</key><string>Nominal</string>
+  <key>processor</key><dict>
+    <key>cpu_energy</key><real>5000</real>
+    <key>gpu_energy</key><real>2500</real>
+    <key>ane_energy</key><real>1250</real>
+    <key>clusters</key><array>
+      <dict>
+        <key>name</key><string>E-Cluster</string>
+        <key>freq_hz</key><real>2000000000</real>
+        <key>idle_ratio</key><real>0.5</real>
+        <key>cpus</key><array>
+          <dict>
+            <key>cpu</key><integer>0</integer>
+            <key>freq_hz</key><real>2000000000</real>
+            <key>idle_ratio</key><real>0.8</real>
+            <key>down_ratio</key><real>0.2002</real>
+          </dict>
+        </array>
+      </dict>
+    </array>
+  </dict>
+  <key>gpu</key><dict>
+    <key>freq_hz</key><real>800000000</real>
+    <key>idle_ratio</key><real>0.75</real>
+  </dict>
+</dict>
+</plist>

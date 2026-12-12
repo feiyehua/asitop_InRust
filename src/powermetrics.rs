@@ -1,16 +1,7 @@
 use anyhow::{Context, Result};
-use plist::{self, Date};
+use plist::Date;
 use serde::Deserialize;
-use std::{
-    collections::VecDeque,
-    fs::{self, File},
-    io::{Cursor, Read, Seek, SeekFrom},
-    process::{Child, Command, Stdio},
-    time::{SystemTime, UNIX_EPOCH},
-};
-
-const POWER_FILE_PREFIX: &str = "/tmp/asitop_powermetrics";
-const MAX_READ_BYTES: u64 = 1 * 1024 * 1024; // 1 MiB from EOF is enough for one sample
+use std::{collections::VecDeque, io::Cursor, time::SystemTime};
 
 #[derive(Debug, Clone)]
 pub struct PowermetricsReading {
@@ -98,119 +89,10 @@ struct RawGpu {
     idle_ratio: f64,
 }
 
-pub fn powermetrics_path(timecode: &str) -> String {
-    format!("{POWER_FILE_PREFIX}{timecode}")
-}
-
-pub fn run_powermetrics(timecode: &str, interval_ms: u64) -> Result<Child> {
-    cleanup_powermetrics_files().ok();
-    let path = powermetrics_path(timecode);
-    let interval_arg = interval_ms.to_string();
-    let mut cmd = Command::new("sudo");
-    cmd.args([
-        "nice",
-        "-n",
-        "10",
-        "powermetrics",
-        "--samplers",
-        "cpu_power,gpu_power,thermal",
-        "-o",
-        &path,
-        "-f",
-        "plist",
-        "-i",
-        &interval_arg,
-    ])
-    .stdin(Stdio::null())
-    .stdout(Stdio::null())
-    .stderr(Stdio::null());
-
-    cmd.spawn().with_context(|| "failed to spawn powermetrics")
-}
-
-pub fn cleanup_powermetrics_files() -> Result<()> {
-    if let Ok(entries) = fs::read_dir("/tmp") {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                if name.starts_with("asitop_powermetrics") {
-                    let _ = fs::remove_file(path);
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn new_timecode() -> String {
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs();
-    now.to_string()
-}
-
-/// Cached reader for powermetrics file to reduce unnecessary I/O
-pub struct PowermetricsReader {
-    path: String,
-    last_len: u64,
-    buffer: Vec<u8>,
-}
-
-impl PowermetricsReader {
-    pub fn new(timecode: &str) -> Self {
-        Self {
-            path: powermetrics_path(timecode),
-            last_len: 0,
-            buffer: Vec::with_capacity(MAX_READ_BYTES as usize),
-        }
-    }
-
-    pub fn set_timecode(&mut self, timecode: &str) {
-        self.path = powermetrics_path(timecode);
-        self.last_len = 0;
-    }
-
-    pub fn parse(&mut self) -> Result<Option<PowermetricsReading>> {
-        let mut file = match File::open(&self.path) {
-            Ok(f) => f,
-            Err(_) => return Ok(None),
-        };
-
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if len == 0 {
-            return Ok(None);
-        }
-
-        // Skip if file size hasn't changed
-        if len == self.last_len {
-            return Ok(None);
-        }
-        self.last_len = len;
-
-        let start = len.saturating_sub(MAX_READ_BYTES);
-        if file.seek(SeekFrom::Start(start)).is_err() {
-            file.seek(SeekFrom::Start(0)).ok();
-        }
-
-        self.buffer.clear();
-        if let Err(e) = file.read_to_end(&mut self.buffer) {
-            if self.buffer.is_empty() {
-                return Err(anyhow::anyhow!("failed to read powermetrics chunk: {}", e));
-            }
-        }
-
-        if self.buffer.is_empty() {
-            return Ok(None);
-        }
-
-        for chunk in self.buffer.split(|b| *b == 0).rev().filter(|c| !c.is_empty()) {
-            if let Ok(snapshot) = plist::from_reader::<_, RawSnapshot>(Cursor::new(chunk)) {
-                return Ok(Some(convert_snapshot(snapshot)));
-            }
-        }
-        Ok(None)
-    }
+/// Decode one complete, unframed plist from powermetrics.
+pub fn decode(bytes: &[u8]) -> Result<PowermetricsReading> {
+    let raw = plist::from_reader(Cursor::new(bytes)).context("invalid powermetrics plist")?;
+    Ok(convert_snapshot(raw))
 }
 
 fn convert_snapshot(raw: RawSnapshot) -> PowermetricsReading {
@@ -334,7 +216,7 @@ fn cluster_stats(clusters: &[ClusterData], prefix: char) -> (Option<u64>, Option
         .iter()
         .filter(|c| c.name.starts_with(prefix))
         .collect();
-    
+
     // Guard against division by zero - matching.len() is checked to be non-empty
     let matching_len = matching.len();
     if matching_len > 0 {
