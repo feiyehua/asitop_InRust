@@ -19,12 +19,15 @@ pub struct PowermetricsReading {
 
 #[derive(Debug, Clone, Default)]
 pub struct CpuMetrics {
-    pub e_cluster_active: u64,
-    pub e_cluster_freq_mhz: u64,
-    pub p_cluster_active: u64,
-    pub p_cluster_freq_mhz: u64,
-    pub e_cores: Vec<CoreMetrics>,
-    pub p_cores: Vec<CoreMetrics>,
+    pub groups: Vec<CoreGroup>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct CoreGroup {
+    pub name: String,
+    pub active_pct: u64,
+    pub freq_mhz: u64,
+    pub cores: Vec<CoreMetrics>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -95,15 +98,32 @@ pub fn decode(bytes: &[u8]) -> Result<PowermetricsReading> {
 
 /// Convert a complete snapshot. Energy is reported in millijoules, not watts.
 fn convert_snapshot(raw: RawSnapshot) -> PowermetricsReading {
-    let mut efficiency = Group::default();
-    let mut performance = Group::default();
+    let mut groups = std::collections::BTreeMap::<String, Group>::new();
     for cluster in raw.processor.clusters {
-        match cluster.name.as_bytes().first().map(u8::to_ascii_uppercase) {
-            Some(b'E') => efficiency.add(cluster),
-            Some(b'P') => performance.add(cluster),
-            _ => continue,
-        }
+        // Combine P0/P1 (and similar) while preserving new or vendor-specific names.
+        let stem = cluster
+            .name
+            .split('-')
+            .next()
+            .unwrap_or_default()
+            .trim_end_matches(|c: char| c.is_ascii_digit());
+        let label = match stem.to_ascii_lowercase().as_str() {
+            "e" | "efficiency" => "E",
+            "p" | "performance" => "P",
+            "s" | "super" => "S",
+            _ => &cluster.name,
+        };
+        groups.entry(label.to_owned()).or_default().add(cluster);
     }
+    let groups = groups
+        .into_iter()
+        .map(|(name, group)| CoreGroup {
+            name,
+            active_pct: group.activity(),
+            freq_mhz: group.freq,
+            cores: group.cores,
+        })
+        .collect();
     PowermetricsReading {
         timestamp: raw.timestamp.into(),
         elapsed: (raw.elapsed_ns > 0).then(|| Duration::from_nanos(raw.elapsed_ns)),
@@ -114,14 +134,7 @@ fn convert_snapshot(raw: RawSnapshot) -> PowermetricsReading {
             raw.processor.ane_energy,
         ]
         .map(|mj| mj.max(0.0) / 1000.0),
-        cpu: CpuMetrics {
-            e_cluster_active: efficiency.activity(),
-            p_cluster_active: performance.activity(),
-            e_cluster_freq_mhz: efficiency.freq,
-            p_cluster_freq_mhz: performance.freq,
-            e_cores: efficiency.cores,
-            p_cores: performance.cores,
-        },
+        cpu: CpuMetrics { groups },
         gpu: GpuMetrics {
             active_pct: active_percent(raw.gpu.idle_ratio).round() as u64,
             freq_mhz: display_freq(raw.gpu.freq_hz),
@@ -195,12 +208,32 @@ fn display_freq(freq_hz: f64) -> u64 {
 mod tests {
     use super::*;
 
+    /// Keep new cluster kinds distinct and merge multiple P clusters.
+    #[test]
+    fn heterogeneous_clusters() {
+        let source = include_str!("../tests/fixtures/sample.plist");
+        let start = source.find("<dict>\n        <key>name").unwrap();
+        let end = source.find("</dict>\n    </array>").unwrap() + 7;
+        let cluster = &source[start..end];
+        let groups = ["P0", "P1", "S", "X"]
+            .map(|name| cluster.replace("E-Cluster", &format!("{name}-Cluster")))
+            .concat();
+        let sample = decode(source.replace(cluster, &groups).as_bytes()).unwrap();
+        let names: Vec<_> = sample
+            .cpu
+            .groups
+            .iter()
+            .map(|g| (g.name.as_str(), g.cores.len()))
+            .collect();
+        assert_eq!(names, [("P", 2), ("S", 1), ("X-Cluster", 1)]);
+    }
+
     /// Confirm that near-zero activity never falls back to a busy cluster.
     #[test]
     fn idle_core_and_units() {
         let sample = decode(include_bytes!("../tests/fixtures/sample.plist")).unwrap();
-        assert_eq!(sample.cpu.e_cluster_active, 0);
-        assert_eq!(sample.cpu.e_cluster_freq_mhz, 2000);
+        assert_eq!(sample.cpu.groups[0].active_pct, 0);
+        assert_eq!(sample.cpu.groups[0].freq_mhz, 2000);
         assert_eq!(sample.gpu.active_pct, 25);
         assert_eq!(sample.joules, [5.0, 2.5, 1.25]);
         assert_eq!(sample.elapsed, Some(Duration::from_millis(2500)));

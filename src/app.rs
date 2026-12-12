@@ -37,8 +37,8 @@ impl AppState {
             memory_stats: MemoryStats::default(),
             io_stats: IoStats::default(),
             power: PowerStats::new(
-                Duration::from_secs(cli.avg.max(1)),
-                Duration::from_secs(cli.interval.max(1)),
+                Duration::from_secs(cli.avg),
+                Duration::from_secs(cli.interval),
             ),
             reading: first,
             thermal_throttle: false,
@@ -75,7 +75,7 @@ impl AppState {
             thermal_throttle: self.thermal_throttle,
             color: self.color,
             show_cores: self.show_cores,
-            ane_percent: (ane.current / f64::from(self.soc.ane_max_power) * 100.0)
+            ane_percent: (ane.current / self.soc.reference[2] * 100.0)
                 .clamp(0.0, 100.0)
                 .round() as u64,
             ane_power_w: ane.current,

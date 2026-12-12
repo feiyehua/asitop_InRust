@@ -22,7 +22,7 @@ use std::time::Duration;
 /// Start sampling before taking over the terminal so startup errors remain readable.
 fn main() -> Result<()> {
     let cli = Cli::parse();
-    let soc = SocInfo::detect();
+    let soc = SocInfo::detect(cli.power_reference);
     println!(
         "{} | Waiting for powermetrics ({}s interval)...",
         soc.name, cli.interval
